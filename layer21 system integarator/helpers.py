@@ -980,7 +980,81 @@ def validate_basic_invoice_payload(payload):
 # ---------------------------
 
 
+# ── Per-business FIRS connection ───────────────────────────────────────────────
+# Each taxpayer gets its own FIRS/NRS API key + secret (and the production base URL)
+# when it registers its ERP on the NRS portal. A business with its own key and secret
+# saved on its Layer21 page uses them; every other business keeps using the server-wide
+# FIRS_API_KEY / FIRS_API_SECRET / FIRS_API_BASE. The business is taken from, in order:
+# the invoice pipeline being run (firs_business_context), g.firs_business, then the
+# API-authenticated g.business.
+import contextvars as _contextvars
+from contextlib import contextmanager as _contextmanager
+
+_FIRS_BUSINESS = _contextvars.ContextVar("firs_business", default=None)
+
+
+@_contextmanager
+def firs_business_context(biz):
+    token = _FIRS_BUSINESS.set(biz)
+    try:
+        yield
+    finally:
+        _FIRS_BUSINESS.reset(token)
+
+
+def _current_firs_business():
+    biz = _FIRS_BUSINESS.get()
+    if biz is None:
+        try:
+            biz = g.get("firs_business") or g.get("business")
+        except RuntimeError:   # no app context
+            biz = None
+    return biz
+
+
+def _own_firs_keys(biz):
+    return (biz is not None and (getattr(biz, "firs_api_key", None) or "").strip()
+            and (getattr(biz, "firs_api_secret", None) or "").strip())
+
+
+def firs_conf_base(default):
+    biz = _current_firs_business()
+    if _own_firs_keys(biz) and (getattr(biz, "firs_api_base", None) or "").strip():
+        return biz.firs_api_base.strip().rstrip("/")
+    return current_app.config.get("FIRS_API_BASE", default)
+
+
+def firs_conf_key():
+    biz = _current_firs_business()
+    return biz.firs_api_key.strip() if _own_firs_keys(biz) else current_app.config.get("FIRS_API_KEY")
+
+
+def firs_conf_secret():
+    biz = _current_firs_business()
+    return biz.firs_api_secret.strip() if _own_firs_keys(biz) else current_app.config.get("FIRS_API_SECRET")
+
+
+def _business_of_invoice(invoice_id):
+    from models import Invoices, Business, db
+    inv = db.session.get(Invoices, invoice_id)
+    if not inv or not inv.business_id:
+        return None
+    return Business.query.filter(Business.buisness_id == inv.business_id).first()
+
+
 def _process_invoice_irn_request(invoice_id) -> dict:
+    """Full IRN pipeline, using the invoice's business's own FIRS keys when it has them."""
+    with firs_business_context(_business_of_invoice(invoice_id)):
+        return _process_invoice_irn_request_impl(invoice_id)
+
+
+def _process_invoice_transmit_only(invoice_id: int) -> dict:
+    """Transmit-only pipeline, using the invoice's business's own FIRS keys when it has them."""
+    with firs_business_context(_business_of_invoice(invoice_id)):
+        return _process_invoice_transmit_only_impl(invoice_id)
+
+
+def _process_invoice_irn_request_impl(invoice_id) -> dict:
     """
     Runs the IRN pipeline for the given invoice_id without any request/login decorators.
     Returns a result dict:
@@ -1571,7 +1645,7 @@ def _process_invoice_irn_request(invoice_id) -> dict:
             log_submission(submission, f"Unexpected error: {exc}", level="ERROR")
         return {"ok": False, "error": "unexpected error", "details": str(exc), "invoice_id": invoice_id}
 
-def _process_invoice_transmit_only(invoice_id: int) -> dict:
+def _process_invoice_transmit_only_impl(invoice_id: int) -> dict:
     """
     Runs only the final two steps of the FIRS pipeline for an invoice
     that has already been signed (submission.status == 'signed' or 'issued').
@@ -1816,13 +1890,13 @@ def firs_validate_irn(inv, biz=None, raise_for_status: bool = True) -> Dict[str,
     Returns parsed JSON on success. If raise_for_status is True, raises RuntimeError
     on HTTP errors (including the response body if available).
     """
-    base = current_app.config.get("FIRS_API_BASE", "https://einvoice1.firs.gov.ng")
+    base = firs_conf_base("https://einvoice1.firs.gov.ng")
     path = current_app.config.get("FIRS_IRN_VALIDATE_PATH", "/api/v1/invoice/irn/validate")
     url = base.rstrip("/") + "/" + path.lstrip("/")
 
     headers = {"Content-Type": "application/json"}
-    api_key = current_app.config.get("FIRS_API_KEY")
-    api_secret = current_app.config.get("FIRS_API_SECRET")
+    api_key = firs_conf_key()
+    api_secret = firs_conf_secret()
     if api_key:
         headers["x-api-key"] = api_key
     if api_secret:
@@ -1897,7 +1971,7 @@ def firs_taxpayer_login(inv, raise_for_status: bool = True) -> Dict[str, Any]:
     Returns parsed JSON on success. If raise_for_status is True, raises RuntimeError
     on HTTP errors (including the response body if available).
     """
-    base = current_app.config.get("FIRS_API_BASE", "https://einvoice1.firs.gov.ng")
+    base = firs_conf_base("https://einvoice1.firs.gov.ng")
     path = current_app.config.get(
         "FIRS_LOGIN_PATH",
         "/api/v1/utilities/authenticate"
@@ -1909,8 +1983,8 @@ def firs_taxpayer_login(inv, raise_for_status: bool = True) -> Dict[str, Any]:
         "Content-Type": "application/json"
     }
     biz = Business.query.filter(Business.buisness_id == inv.business_id).first()
-    api_key = current_app.config.get("FIRS_API_KEY")
-    api_secret = current_app.config.get("FIRS_API_SECRET")
+    api_key = firs_conf_key()
+    api_secret = firs_conf_secret()
 
     if api_key:
         headers["x-api-key"] = api_key
@@ -2003,13 +2077,13 @@ def firs_validate_invoice(payload: dict, raise_for_status=True) -> dict:
 
     If a flat payload is provided, it will be posted as-is (no camelCase transform or wrapper).
     """
-    base = current_app.config.get("FIRS_API_BASE", "https://einvoice1.firs.gov.ng")
+    base = firs_conf_base("https://einvoice1.firs.gov.ng")
     path = current_app.config.get("FIRS_VALIDATE_PATH", "/api/v1/invoice/validate")
     url = base.rstrip("/") + "/" + path.lstrip("/")
 
     headers = {"Content-Type": "application/json"}
-    api_key = current_app.config.get("FIRS_API_KEY")
-    api_secret = current_app.config.get("FIRS_API_SECRET")
+    api_key = firs_conf_key()
+    api_secret = firs_conf_secret()
     if api_key:
         headers["x-api-key"] = api_key
     if api_secret:
@@ -2260,13 +2334,13 @@ def firs_sign_invoice(payload: dict, api_key: str = None, api_secret: str = None
     the "wrapped_payload_json" fallback which can trigger the 'invoice.irn is required' error.
     For wrapper payloads or signature payloads, the previous fallback attempts remain.
     """
-    base = current_app.config.get("FIRS_API_BASE", "https://eivc-k6z6d.ondigitalocean.app")
+    base = firs_conf_base("https://eivc-k6z6d.ondigitalocean.app")
     path = current_app.config.get("FIRS_SIGN_PATH", "/api/v1/invoice/sign")
     url = base.rstrip("/") + "/" + path.lstrip("/")
 
     headers = {"Content-Type": "application/json"}
-    api_key = api_key or current_app.config.get("FIRS_API_KEY")
-    api_secret = api_secret or current_app.config.get("FIRS_API_SECRET")
+    api_key = api_key or firs_conf_key()
+    api_secret = api_secret or firs_conf_secret()
     if api_key:
         headers["x-api-key"] = api_key
     if api_secret:
@@ -2495,7 +2569,7 @@ def transmit_to_firs(irn: str) -> dict:
         logger.info("FIRS_TEST_MODE enabled: simulate transmit for IRN %s", irn)
         return {"status": "transmitted", "irn": irn, "simulated": True}
 
-    base = current_app.config.get("FIRS_API_BASE", "https://einvoice.firs.gov.ng").rstrip("/")
+    base = firs_conf_base("https://einvoice.firs.gov.ng").rstrip("/")
     # allow custom path like "/api/v1/invoice/transmit/{irn}" or "/api/v1/invoice/transmit"
     transmit_path = current_app.config.get("FIRS_TRANSMIT_PATH", "/api/v1/invoice/transmit/{irn}")
     if "{irn}" in transmit_path:
@@ -2507,8 +2581,8 @@ def transmit_to_firs(irn: str) -> dict:
     url = base + "/" + path.lstrip("/")
 
     headers = {"Content-Type": "application/json"}
-    api_key = current_app.config.get("FIRS_API_KEY")
-    api_secret = current_app.config.get("FIRS_API_SECRET")
+    api_key = firs_conf_key()
+    api_secret = firs_conf_secret()
     if api_key:
         headers["x-api-key"] = api_key
     if api_secret:
@@ -2554,7 +2628,7 @@ def firs_lookup_tin(tin: str) -> dict:
         logger.info("FIRS_TEST_MODE enabled: simulating TIN lookup for TIN %s", tin)
         return {"ok": True, "tin": tin, "simulated": True, "status": "found"}
 
-    base = current_app.config.get("FIRS_API_BASE", "https://einvoice.firs.gov.ng").rstrip("/")
+    base = firs_conf_base("https://einvoice.firs.gov.ng").rstrip("/")
     lookup_path = current_app.config.get(
         "FIRS_TIN_LOOKUP_PATH",
         "/api/v1/invoice/transmit/lookup/tin/{tin}"
@@ -2567,8 +2641,8 @@ def firs_lookup_tin(tin: str) -> dict:
     url = base + "/" + path.lstrip("/")
 
     headers = {"Content-Type": "application/json"}
-    api_key    = current_app.config.get("FIRS_API_KEY")
-    api_secret = current_app.config.get("FIRS_API_SECRET")
+    api_key    = firs_conf_key()
+    api_secret = firs_conf_secret()
     if api_key:
         headers["x-api-key"] = api_key
     if api_secret:
@@ -2751,8 +2825,8 @@ def _firs_headers():
     if token:
         headers["Authorization"] = f"Bearer {token}"
         return headers
-    api_key = current_app.config.get("FIRS_API_KEY")
-    api_secret = current_app.config.get("FIRS_API_SECRET")
+    api_key = firs_conf_key()
+    api_secret = firs_conf_secret()
     if api_key:
         headers["x-api-key"] = api_key
     if api_secret:
@@ -2769,7 +2843,7 @@ def firs_self_health_check_call() -> dict:
     import requests
     from flask import current_app
 
-    base = current_app.config.get("FIRS_API_BASE", "https://einvoice.firs.gov.ng")
+    base = firs_conf_base("https://einvoice.firs.gov.ng")
     url = f"{base}/api/v1/invoice/transmit/self-health-check"
 
     try:

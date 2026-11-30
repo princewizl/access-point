@@ -291,6 +291,13 @@
                   {% endif %}
                 </div>
                 <div class="cred-row">
+                  <div class="cred-icon"><i class="bi bi-globe"></i></div>
+                  <div style="flex:1">
+                    <div class="cred-label">FIRS Connection</div>
+                    <div class="cred-val">{% if business.firs_api_key and business.firs_api_secret %}Own keys · {{ business.firs_api_base or 'server default URL' }}{% else %}<span style="color:var(--muted);font-style:italic">Server-wide FIRS keys</span>{% endif %}</div>
+                  </div>
+                </div>
+                <div class="cred-row">
                   <div class="cred-icon"><i class="bi bi-person-badge"></i></div>
                   <div style="flex:1">
                     <div class="cred-label">NRS Portal Login</div>
@@ -395,6 +402,8 @@
         <div class="field"><label>FIRS API Key</label><input name="firs_api_key" value="{{ business.firs_api_key or '' }}" placeholder="Provided by FIRS"/></div>
         <div class="field"><label>FIRS API Secret</label><input name="firs_api_secret" type="password" placeholder="Leave blank to keep current"/></div>
       </div>
+      <div class="field" style="margin-top:.5rem"><label>FIRS API Base URL</label><input name="firs_api_base" value="{{ business.firs_api_base or '' }}" placeholder="e.g. https://einvoice1.nrs.gov.ng (blank = server default)"/></div>
+      <div style="font-size:.7rem;color:var(--muted);margin-top:.35rem">With its own key and secret saved, this business's invoices go to FIRS with them (and this base URL). Otherwise the server-wide FIRS keys are used.</div>
 
       <div class="form-section" style="margin-top:1.25rem">NRS Portal Login (taxpayer)</div>
       <div class="fg">

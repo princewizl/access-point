@@ -1823,7 +1823,7 @@ def _migrate_schema():
             cols = {c['name'] for c in insp.get_columns('businesses')}
             if 'tier' not in cols:
                 conn.execute(text("ALTER TABLE businesses ADD COLUMN tier VARCHAR(16) DEFAULT 'starter'"))
-            for col in ('nrs_email', 'nrs_password'):
+            for col in ('nrs_email', 'nrs_password', 'firs_api_base'):
                 if col not in cols:
                     conn.execute(text(f'ALTER TABLE businesses ADD COLUMN {col} VARCHAR(255)'))
         if 'partner_companies' in table_names:
@@ -2314,7 +2314,8 @@ def business_detail(business_id):
         business.service_id   = request.form.get('service_id', '').strip() or None
         business.callback_url = request.form.get('callback_url', '').strip() or None
         business.firs_api_key = request.form.get('firs_api_key', '').strip() or None
- 
+        business.firs_api_base = request.form.get('firs_api_base', '').strip().rstrip('/') or None
+
         firs_secret = request.form.get('firs_api_secret', '').strip()
         if firs_secret:
             business.firs_api_secret = firs_secret   # store / encrypt as needed

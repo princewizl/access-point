@@ -18,7 +18,8 @@ from helpers import (
     build_firs_validate_payload_from_invoice, firs_validate_invoice,
     sign_payload_with_app_key, make_invoice_xml, sign_payload_rsa_b64,
     firs_sign_invoice, transmit_to_firs, generate_irn, log_submission,
-    _process_invoice_irn_request, _process_invoice_transmit_only
+    _process_invoice_irn_request, _process_invoice_transmit_only,
+    firs_conf_base, firs_conf_key, firs_conf_secret, firs_business_context,
 )
 from models import InvoiceSubmission,SubmissionLog
 
@@ -569,6 +570,10 @@ def invoice_request_irn_web(invoice_id):
     # build payload
     try:
         biz = Business.query.filter_by(id=inv.business_id).first() if inv.business_id else None
+        # FIRS calls below use this business's own FIRS keys when it has them
+        # (Invoices.business_id holds the FIRS business UUID, i.e. Business.buisness_id)
+        g.firs_business = (Business.query.filter(Business.buisness_id == inv.business_id).first()
+                           if inv.business_id else None)
         # If no business found, use environment variables for testing
         if not biz:
             logger.info("No business found for invoice %s, using test environment variables", invoice_id)
@@ -906,16 +911,16 @@ def api_submission_logs_recent_simple():
 
 def _firs_headers():
     headers = {"Content-Type": "application/json"}
-    if current_app.config.get("FIRS_API_KEY"):
-        headers["x-api-key"] = current_app.config["FIRS_API_KEY"]
-    if current_app.config.get("FIRS_API_SECRET"):
-        headers["x-api-secret"] = current_app.config["FIRS_API_SECRET"]
+    if firs_conf_key():
+        headers["x-api-key"] = firs_conf_key()
+    if firs_conf_secret():
+        headers["x-api-secret"] = firs_conf_secret()
     return headers
 
 @firs_bp.route("/firs/self-health-check", methods=["GET"])
 def firs_self_health_check():
     """Confirm APP readiness before transmitting invoices."""
-    base = current_app.config.get("FIRS_API_BASE", "https://einvoice.firs.gov.ng")
+    base = firs_conf_base("https://einvoice.firs.gov.ng")
     url = f"{base}/api/v1/invoice/transmit/self-health-check"
 
     try:
@@ -929,7 +934,7 @@ def firs_self_health_check():
 @firs_bp.route("/firs/lookup/irn/<string:irn>", methods=["GET"])
 def firs_lookup_irn(irn):
     """Retrieve invoice details by IRN."""
-    base = current_app.config.get("FIRS_API_BASE", "https://einvoice.firs.gov.ng")
+    base = firs_conf_base("https://einvoice.firs.gov.ng")
     url = f"{base}/api/v1/invoice/transmit/lookup/{irn}"
 
     try:
@@ -943,7 +948,7 @@ def firs_lookup_irn(irn):
 @firs_bp.route("/firs/lookup/tin/<string:tin>", methods=["GET"])
 def firs_lookup_tin(tin):
     """Retrieve invoice details by TIN."""
-    base = current_app.config.get("FIRS_API_BASE", "https://einvoice.firs.gov.ng")
+    base = firs_conf_base("https://einvoice.firs.gov.ng")
     url = f"{base}/api/v1/invoice/transmit/lookup/tin/{tin}"
 
     try:

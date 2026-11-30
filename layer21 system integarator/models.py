@@ -484,6 +484,8 @@ class Business(db.Model):
     private_key_enc = Column(Text, nullable=True)  # if storing private key (encrypt strongly)
     firs_api_key = db.Column(db.String(255), nullable=True)
     firs_api_secret = db.Column(db.String(255), nullable=True)
+    # FIRS/NRS base URL for this business's own keys (e.g. production); empty = server default
+    firs_api_base = Column(String(255), nullable=True)
     # Taxpayer's NRS e-invoice portal login, used for the FIRS taxpayer login step when
     # the invoice itself carries none (ERP channels: Sage Evolution, Odoo)
     nrs_email = Column(String(255), nullable=True)

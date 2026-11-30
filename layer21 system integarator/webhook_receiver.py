@@ -8,6 +8,7 @@ from sqlalchemy import Column, Integer, String, DateTime, Text, Boolean
 from sqlalchemy.exc import SQLAlchemyError
 
 from models import db  # adjust import to match your codebase (SQLAlchemy instance)
+from helpers import firs_conf_base, firs_conf_key, firs_conf_secret, firs_business_context
 import logging
 import requests
 from typing import Union, Optional
@@ -134,10 +135,24 @@ def receive_transmit_webhook():
         return ("", 200)
 
 def _send_ack_to_firs(irn: str, ack_note: Optional[str], by: str, timeout: int = 30) -> dict:
+    """ACK with the FIRS keys of the business that owns this IRN (server-wide keys otherwise)."""
+    biz = None
+    try:
+        from models import Invoices, Business
+        inv = Invoices.query.filter(Invoices.irn == irn).first()
+        if inv and inv.business_id:
+            biz = Business.query.filter(Business.buisness_id == inv.business_id).first()
+    except Exception:
+        logger.exception("Could not find the business for IRN %s; using server-wide FIRS keys", irn)
+    with firs_business_context(biz):
+        return _send_ack_to_firs_impl(irn, ack_note, by, timeout)
+
+
+def _send_ack_to_firs_impl(irn: str, ack_note: Optional[str], by: str, timeout: int = 30) -> dict:
     """
     Best-effort outbound ACK to the Exchange. Returns parsed response or error dict.
     """
-    base = current_app.config.get("FIRS_API_BASE", "https://einvoice.firs.gov.ng").rstrip("/")
+    base = firs_conf_base("https://einvoice.firs.gov.ng").rstrip("/")
     ack_path = current_app.config.get("FIRS_ACK_PATH", "/api/v1/invoice/transmit/{irn}")  # default re-use
     if "{irn}" in ack_path:
         ack_path = ack_path.format(irn=irn)
@@ -146,10 +161,10 @@ def _send_ack_to_firs(irn: str, ack_note: Optional[str], by: str, timeout: int =
     ack_url = base + "/" + ack_path.lstrip("/")
 
     headers = {"Content-Type": "application/json"}
-    if current_app.config.get("FIRS_API_KEY"):
-        headers["x-api-key"] = current_app.config["FIRS_API_KEY"]
-    if current_app.config.get("FIRS_API_SECRET"):
-        headers["x-api-secret"] = current_app.config["FIRS_API_SECRET"]
+    if firs_conf_key():
+        headers["x-api-key"] = firs_conf_key()
+    if firs_conf_secret():
+        headers["x-api-secret"] = firs_conf_secret()
 
     payload = {"irn": irn, "message": "ACKNOWLEDGED", "ack_note": ack_note or "", "acked_by": by}
     try:
