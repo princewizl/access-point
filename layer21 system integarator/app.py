@@ -41,6 +41,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from math import ceil
 from typing import Optional
+from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
@@ -116,7 +117,10 @@ FIRS_TEST_MODE = os.environ.get("FIRS_TEST_MODE", "1") == "1"  # if true, simula
 limiter = Limiter(
     app=app,
     key_func=get_remote_address,
-    default_limits=["200 per day", "50 per hour"],
+    # Per visitor (IP). An open dashboard calls the server about every 5 seconds
+    # and a whole office can share one IP, so this only stops floods. The invoice
+    # APIs also have their own per-business limit (helpers._check_tier_rate_limit).
+    default_limits=["600 per minute"],
     storage_uri="memory://"  # Or use Redis: "redis://localhost:6379"
 )
 
@@ -493,7 +497,7 @@ def index():
     return render_template('index.html')
 
 @app.route("/register", methods=["GET", "POST"])
-@limiter.limit("3 per hour")
+@limiter.limit("30 per hour", methods=["POST"])
 @login_required
 @admin_required
 def register():
@@ -595,7 +599,7 @@ def verify_email(token):
 
 
 @app.route('/login', methods=['GET', 'POST'])
-@limiter.limit("3 per minute")
+@limiter.limit("10 per minute", methods=["POST"])
 def login():
     if request.method == 'POST':
         username = request.form.get('username', '').strip()
@@ -1453,70 +1457,56 @@ def make_qr_datauri(self, box_size:int=6, border:int=4) -> str:
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         return f"data:image/png;base64,{b64}"
 
+def _get_viewable_invoice(invoice_id):
+    """The invoice, if this user may see it: admins see all, clients only their own."""
+    inv = Invoices.query.get_or_404(invoice_id)
+    if not current_user.is_admin:
+        if not (current_user.is_client() and current_user.business_id
+                and inv.business_id == current_user.business_id):
+            abort(403)
+    return inv
+
+def _encrypted_invoice_qr(inv, irn):
+    """QR data URI, or None when the business has no NRS public key/certificate."""
+    business = Business.query.filter_by(buisness_id=inv.business_id).first()
+    if not (irn and business and business.certificate_pem and business.firs_certificate):
+        return None
+    try:
+        return make_irn_qr_from_business(business, irn)[1]
+    except Exception:
+        current_app.logger.exception("Failed to build QR for invoice %s", inv.id)
+        return None
+
 @app.route("/invoice/<int:invoice_id>")
 @login_required
 def invoice_detail(invoice_id):
-    if not current_user.is_admin:
-        abort(403)
-    inv = Invoices.query.get_or_404(invoice_id)
-    business = Business.query.filter_by(buisness_id=inv.business_id).first()
-    # Generate inline data-uri for faster embed in some contexts, but keep qr.png endpoint for PDF and img tag
-    qr_data_uri = None
-    # Prefer to show a stable URL for the QR image (works in PDF rendering too)
-    qr_url = url_for('invoice_qr', invoice_id=inv.id)
-
-    # load crypto keys file (if present) and build encrypted QR
-    keys_path = current_app.config.get("CRYPTO_KEYS_PATH") or os.path.join(current_app.root_path, "crypto_keys.txt")
-    try:
-        crypto_txt = None
-        if os.path.exists(keys_path):
-            with open(keys_path, "r", encoding="utf-8") as fh:
-                crypto_txt = fh.read()
-        if crypto_txt and inv.irn:
-            from helpers import make_irn_qr_from_business
-            # this returns (encrypted_b64, qr_data_uri)
-            _, qr_data_uri = make_irn_qr_from_business(business, inv.irn)
-    except Exception:
-        current_app.logger.exception("Failed to build QR for invoice %s", invoice_id)
-
+    inv = _get_viewable_invoice(invoice_id)
+    qr_data_uri = _encrypted_invoice_qr(inv, inv.irn)
+    # Without encryption the qr.png route can always draw a plain QR
+    qr_url = None if current_app.config.get("FIRS_QR_ENCRYPTED") else url_for('invoice_qr', invoice_id=inv.id)
     return render_template("invoice_detail.html", invoice=inv, qr_url=qr_url, qr_data_uri=qr_data_uri)
 
 @app.route("/invoice/<int:invoice_id>/qr.png")
+@login_required
 def invoice_qr(invoice_id):
-    inv = Invoices.query.get_or_404(invoice_id)
+    inv = _get_viewable_invoice(invoice_id)
     use_encrypted = current_app.config.get("FIRS_QR_ENCRYPTED", True)
-    business = Business.query.filter_by(buisness_id=inv.business_id).first()
     if use_encrypted:
-        keys_path = current_app.config.get("CRYPTO_KEYS_PATH") or os.path.join(current_app.root_path, "crypto_keys.txt")
-        try:
-            with open(keys_path, "r", encoding="utf-8") as fh:
-                crypto_txt = fh.read()
-        except Exception as e:
-            current_app.logger.exception("Failed to read crypto keys file: %s", e)
-            return ("crypto keys not available on server", 500)
-
-        try:
-            irn = inv.irn or inv.irn_candidate
-            if not irn:
-                return ("No IRN available for this invoice", 400)
-
-            _, qr_data_uri = make_irn_qr_from_business(
-                business, irn
-            )
-            png_bytes = base64.b64decode(qr_data_uri.split(",", 1)[1])
-            return send_file(
-                BytesIO(png_bytes),
-                mimetype="image/png",
-                download_name=f"invoice_{invoice_id}_qr.png"
-            )
-        except Exception as e:
-            current_app.logger.exception("QR generation failed for invoice %s: %s", invoice_id, e)
-            return (f"QR generation failed: {str(e)}", 500)
+        irn = inv.irn or inv.irn_candidate
+        if not irn:
+            return ("No IRN available for this invoice", 400)
+        qr_data_uri = _encrypted_invoice_qr(inv, irn)
+        if not qr_data_uri:
+            return ("No QR code available for this invoice", 404)
+        return send_file(
+            BytesIO(base64.b64decode(qr_data_uri.split(",", 1)[1])),
+            mimetype="image/png",
+            download_name=f"invoice_{invoice_id}_qr.png"
+        )
 
     else:
         try:
-            txt = inv.make_firs_qr_payload_text()
-            data_uri = make_qr_datauri(txt, box_size=6, border=4)
+            data_uri = inv.make_qr_datauri(box_size=6, border=4)
             png_bytes = base64.b64decode(data_uri.split(",", 1)[1])
             return send_file(
                 BytesIO(png_bytes),
@@ -1532,29 +1522,9 @@ def invoice_qr(invoice_id):
 def invoice_pdf(invoice_id):
     current_app.logger.info(f"Starting PDF generation for invoice {invoice_id}")
     
-    inv = Invoices.query.get_or_404(invoice_id)
-    business = Business.query.filter_by(buisness_id=inv.business_id).first()
-    
-    # Build QR data
-    qr_data_uri = None
-    keys_path = current_app.config.get("CRYPTO_KEYS_PATH") or os.path.join(current_app.root_path, "crypto_keys.txt")
-    
-    try:
-        current_app.logger.info(f"Generating QR code for invoice {invoice_id}")
-        crypto_txt = None
-        if os.path.exists(keys_path):
-            with open(keys_path, "r", encoding="utf-8") as fh:
-                crypto_txt = fh.read()
-        try:
-            if crypto_txt and inv.irn:
-                from helpers import make_irn_qr_from_business
-                _, qr_data_uri = make_irn_qr_from_business(business, inv.irn)
-        except Exception as e:
-            current_app.logger.exception(f"QR failed: {e}")
-            raise  #
-    except Exception as e:
-        current_app.logger.exception(f"Failed to build QR for invoice {invoice_id}: {str(e)}")
-    
+    inv = _get_viewable_invoice(invoice_id)
+    qr_data_uri = _encrypted_invoice_qr(inv, inv.irn)
+
     # Try to render PDF with WeasyPrint
     try:
         current_app.logger.info(f"Starting WeasyPrint render for invoice {invoice_id}")
@@ -1578,7 +1548,7 @@ def invoice_pdf(invoice_id):
             return render_template(
                 "invoice_detail.html", 
                 invoice=inv, 
-                qr_url=url_for('invoice_qr', invoice_id=inv.id), 
+                qr_url=None,
                 qr_data_uri=qr_data_uri
             )
         except Exception as e2:
@@ -1597,15 +1567,18 @@ def view_submission_logs(submission_id):
 
 
 @app.route("/client/submission/<int:submission_id>/logs/view")
-@client_required
 @login_required
+@client_required
 def client_view_submission_logs(submission_id):
-    # Normalize current user's business id (works if stored as string or int)
-    user_biz = getattr(current_user, "business_id", None)
-    
-    submission = InvoiceSubmission.query.filter_by(
-        id=submission_id,
-        business_id=user_biz
+    # Submissions store the business row id; users store the NRS business id (a UUID)
+    business = None
+    if current_user.business_id:
+        business = Business.query.filter_by(buisness_id=current_user.business_id).first()
+    if not business:
+        abort(404)
+    submission = InvoiceSubmission.query.filter(
+        InvoiceSubmission.id == submission_id,
+        InvoiceSubmission.business_id.in_([business.id, business.buisness_id]),
     ).first_or_404()
 
     # Fetch logs ordered by created_at. Using submission.id ensures we don't leak data.
@@ -2154,7 +2127,13 @@ def health():
 @app.errorhandler(500)
 def server_error(e):
     app.logger.exception("Server error")
-    return render_template("500.html"), 500
+    return render_template("errors/500.html"), 500
+
+@app.errorhandler(429)
+def too_many_requests(e):
+    if request.path.startswith("/api/") or request.is_json:
+        return jsonify(ok=False, error="Too many requests. Please wait a minute and try again."), 429
+    return render_template("errors/429.html"), 429
 
 @app.errorhandler(404)
 def not_found(e):
@@ -2170,6 +2149,9 @@ def bad_request(e):
 
 @app.errorhandler(Exception)
 def handle_exception(e):
+    # 401, 405 and other HTTP errors keep their own code; only real faults are a 500
+    if isinstance(e, HTTPException):
+        return e
     # Log the error but don't expose details to user
     app.logger.exception("Unhandled exception")
     return render_template("errors/500.html"), 500

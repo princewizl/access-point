@@ -7,7 +7,7 @@ Blueprint exposing endpoints:
 Register with: app.register_blueprint(firs_bp)
 """
 
-from flask import Blueprint, request, jsonify, current_app, g, url_for, redirect, flash, Response, stream_with_context
+from flask import Blueprint, request, jsonify, current_app, g, url_for, redirect, flash, Response
 from flask_login import login_required
 from datetime import datetime
 import json, logging, os, time
@@ -800,62 +800,40 @@ def invoice_request_irn_web(invoice_id):
 @firs_bp.route("/api/submission-logs/stream")
 def api_submission_logs_stream():
     """
-    SSE endpoint that streams SubmissionLog rows as JSON events:
-      event: submission_log
-      data: {...}
-    Clients should pass optional ?last_id=N to receive rows with id>N.
-    NOTE: This simple in-process implementation works best with a single worker/process.
-    For multi-process (gunicorn with workers) use Redis pub/sub or other broker.
+    Server-sent events for the dashboard ticker (event: submission_log).
+
+    Each request returns what is new and ends; the browser reconnects by itself
+    after `retry` ms and sends the last id it saw in Last-Event-ID. The response
+    must never be held open: Gunicorn's sync workers serve one request at a time,
+    so every open dashboard would take a worker and block the rest of the site.
     """
-    try:
-        # quick auth-like guard: if not logged in return 401 JSON rather than streaming login HTML
-        from flask_login import current_user
-        if not (current_user and current_user.is_authenticated):
-            return jsonify({"ok": False, "error": "not_authenticated"}), 401
-    except Exception:
-        # if flask-login not present, continue (useful for debugging)
-        pass
+    from flask_login import current_user
+    if not current_user.is_authenticated:
+        return jsonify({"ok": False, "error": "not_authenticated"}), 401
 
     try:
-        last_id = int(request.args.get("last_id", 0) or 0)
-    except Exception:
+        last_id = int(request.headers.get("Last-Event-ID") or request.args.get("last_id") or 0)
+    except ValueError:
         last_id = 0
 
-    def gen(last_id):
-        # long-running generator that polls DB and yields SSE formatted events
-        # runs until client disconnects
-        while True:
-            try:
-                rows = (SubmissionLog.query
-                        .filter(SubmissionLog.id > last_id)
-                        .order_by(SubmissionLog.id.asc())
-                        .limit(50)
-                        .all())
-                for r in rows:
-                    payload = {
-                        "id": r.id,
-                        "submission_id": r.submission_id,
-                        "level": r.level,
-                        "message": r.message,
-                        "created_at": r.created_at.isoformat() if r.created_at else None
-                    }
-                    # SSE event named 'submission_log' with JSON payload
-                    yield f"event: submission_log\n"
-                    yield f"data: {json.dumps(payload)}\n\n"
-                    last_id = r.id
-                # heartbeat to keep connection alive (optional)
-                yield f": heartbeat\n\n"
-            except GeneratorExit:
-                # client disconnected
-                break
-            except Exception as exc:
-                current_app.logger.exception("SSE stream error")
-                # if DB error, wait longer before retrying
-                time.sleep(2)
-            # poll interval
-            time.sleep(1.0)
+    if last_id:
+        rows = (SubmissionLog.query.filter(SubmissionLog.id > last_id)
+                .order_by(SubmissionLog.id.asc()).limit(50).all())
+    else:
+        # first connection: just the latest few, not the whole history
+        rows = SubmissionLog.query.order_by(SubmissionLog.id.desc()).limit(5).all()[::-1]
 
-    return Response(stream_with_context(gen(last_id)), mimetype="text/event-stream")
+    out = ["retry: 5000\n\n"]
+    for r in rows:
+        payload = {
+            "id": r.id,
+            "submission_id": r.submission_id,
+            "level": r.level,
+            "message": r.message,
+            "created_at": r.created_at.isoformat() if r.created_at else None
+        }
+        out.append(f"id: {r.id}\nevent: submission_log\ndata: {json.dumps(payload)}\n\n")
+    return Response("".join(out), mimetype="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 @firs_bp.route("/api/submission-logs/<int:log_id>")
 def api_submission_log_get(log_id):
@@ -883,6 +861,9 @@ def api_submission_log_get(log_id):
 
 @firs_bp.route("/api/submission-logs/recent-simple")
 def api_submission_logs_recent_simple():
+    from flask_login import current_user
+    if not current_user.is_authenticated:
+        return jsonify({"ok": False, "error": "not_authenticated"}), 401
 
     try:
         last_id = int(request.args.get("last_id", 0) or 0)

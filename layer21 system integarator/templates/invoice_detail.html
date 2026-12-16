@@ -148,6 +148,7 @@
       <img src="/static/img/layer21light.png" alt="Layer21" class="sb-logo"/>
     </a>
     <nav class="sb-nav">
+      {% if current_user.is_admin %}
       <div class="sb-section-label">Main</div>
       <a href="{{ url_for('dashboard') }}" class="sb-link"><i class="bi bi-grid-1x2 sb-icon"></i><span class="sb-label">Dashboard</span></a>
       <a href="#" class="sb-link active"><i class="bi bi-file-earmark-text sb-icon"></i><span class="sb-label">Invoices</span></a>
@@ -167,10 +168,13 @@
       <a href="{{ url_for('list_complaints') }}" class="sb-link"><i class="bi bi-headset sb-icon"></i><span class="sb-label">HelpDesk</span></a>
       <a href="{{ url_for('documentation.list_documents') }}" class="sb-link"><i class="bi bi-file-code sb-icon"></i><span class="sb-label">Documents</span></a>
       <a href="#" class="sb-link"><i class="bi bi-bar-chart-line sb-icon"></i><span class="sb-label">Reports</span><span class="badge bg-warning text-dark ms-2">Coming Soon</span></a>
+      {% else %}
+      <a href="{{ url_for('client_dashboard') }}" class="sb-link"><i class="bi bi-grid-1x2 sb-icon"></i><span class="sb-label">Dashboard</span></a>
+      {% endif %}
     </nav>
     <div class="sb-bottom">
       <button class="sb-collapse-btn" onclick="toggleSB()"><i class="bi bi-layout-sidebar-reverse" style="font-size:.85rem"></i><span class="sb-label">Collapse</span></button>
-      <div class="sb-bottom-info"><div class="sb-avatar">AD</div><div><div class="sb-user-name">Admin</div><div class="sb-user-role">System Admin</div></div></div>
+      <div class="sb-bottom-info">{% if current_user.is_admin %}<div class="sb-avatar">AD</div><div><div class="sb-user-name">Admin</div><div class="sb-user-role">System Admin</div></div>{% else %}<div><div class="sb-user-name">{{ current_user.username }}</div></div>{% endif %}</div>
     </div>
   </aside>
 
@@ -184,7 +188,7 @@
         </div>
       </div>
       <div class="topbar-right">
-        <a href="{{ url_for('dashboard') }}" class="btn btn-ghost"><i class="bi bi-arrow-left"></i> Dashboard</a>
+        <a href="{{ url_for('dashboard' if current_user.is_admin else 'client_dashboard') }}" class="btn btn-ghost"><i class="bi bi-arrow-left"></i> Dashboard</a>
         <a href="{{ url_for('invoice_pdf', invoice_id=invoice.id) }}" class="btn btn-primary"><i class="bi bi-download"></i> PDF</a>
         <div class="icon-btn"><i class="bi bi-bell"></i><span class="notif-dot"></span></div>
         <a href="/logout" class="icon-btn"><i class="bi bi-box-arrow-right"></i></a>
@@ -247,11 +251,13 @@
                     </thead>
                     <tbody>
                       {% for ln in invoice.invoice_line %}
+                      {# Each source names the quantity differently, and any field can be missing #}
+                      {% set qty = ln.quantity if ln.quantity is number else ln.invoiced_quantity %}
                       <tr>
                         <td class="desc">{{ ln.description or ln.item_name or '—' }}</td>
-                        <td class="mono">{{ ln.quantity|default('—') }}</td>
+                        <td class="mono">{{ qty if qty is number else '—' }}</td>
                         <td class="mono">{{ ln.price|default('—') }}</td>
-                        <td class="mono">{{ (ln.quantity|float * ln.price|float) if (ln.quantity is not none and ln.price is not none) else (ln.line_extension_amount|default('—')) }}</td>
+                        <td class="mono">{{ ln.line_extension_amount or ((qty * ln.price)|round(2) if qty is number and ln.price is number else '—') }}</td>
                       </tr>
                       {% else %}
                       <tr class="empty-row"><td colspan="4"><i class="bi bi-inbox" style="margin-right:.4rem"></i>No line items on this invoice</td></tr>
@@ -310,8 +316,10 @@
                 <div class="card qr-card">
                   {% if qr_data_uri %}
                   <img src="{{ qr_data_uri }}" alt="Invoice QR" class="qr-img"/>
-                  {% else %}
+                  {% elif qr_url %}
                   <img src="{{ qr_url }}" alt="Invoice QR" class="qr-img"/>
+                  {% else %}
+                  <div style="color:var(--muted);font-size:.75rem">No QR code available</div>
                   {% endif %}
                   <div class="qr-irn"><span style="color:var(--muted)">IRN: </span>{{ invoice.irn }}</div>
                   {% if invoice.csid %}
@@ -322,7 +330,8 @@
 
                 <!-- Actions -->
                 <div style="display:flex;flex-direction:column;gap:.5rem">
-                  {% if invoice.irn %}
+                  {% if not current_user.is_admin %}
+                  {% elif invoice.irn %}
                   <form method="POST" action="{{ url_for('firs.invoice_request_irn_web', invoice_id=invoice.id) }}">
                     <button type="submit" class="btn btn-warn" style="width:100%;justify-content:center">
                       <i class="bi bi-arrow-clockwise"></i> Re-request IRN

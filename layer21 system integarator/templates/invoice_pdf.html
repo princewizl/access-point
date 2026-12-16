@@ -58,7 +58,7 @@
         {% for ln in invoice.invoice_line %}
           <tr>
             <td>{{ ln.description or ln.item_name or '—' }}</td>
-            <td class="text-right">{{ ln.quantity|default('') }}</td>
+            <td class="text-right">{{ ln.quantity if ln.quantity is number else ln.invoiced_quantity|default('') }}</td>
             <td class="text-right">{{ ln.price|default('') }}</td>
             <td class="text-right">{{ ln.line_extension_amount|default('') }}</td>
           </tr>
