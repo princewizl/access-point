@@ -102,15 +102,31 @@ def run_erp_invoice_pipeline(data, source, received_message):
             f"{source} duplicate push — resuming pipeline from status={existing_status!r}",
         )
         try:
+            signed = (existing_invoice.irn_status in ("issued", "signed", "transmitted")
+                      or existing_status in ("signed", "issued", "transmit_failed"))
             incoming_customer = data.get("accounting_customer_party")
             if incoming_customer and incoming_customer.get("tin"):
                 existing_invoice.accounting_customer_party = dict(incoming_customer)
-                db.session.commit()
+            if not signed:
+                # Nothing is at FIRS yet, so corrections made in the ERP (HS codes, amounts,
+                # supplier details) must replace what was stored on the first attempt.
+                existing_invoice.business_id = business_id
+                existing_invoice.accounting_supplier_party = {
+                    **(data.get("accounting_supplier_party") or {}), "service_id": service_id}
+                existing_invoice.invoice_line = data.get("invoice_line") or []
+                existing_invoice.tax_total = data.get("tax_total") or []
+                existing_invoice.legal_monetary_total = data.get("legal_monetary_total") or {}
+                existing_invoice.payment_means = data.get("payment_means") or []
+                existing_invoice.document_currency_code = data.get("document_currency_code", "NGN")
+                if data.get("due_date"):
+                    existing_invoice.due_date = datetime.fromisoformat(data["due_date"]).date()
+            db.session.commit()
             if existing_invoice.irn_status in ("issued", "signed") or existing_status in ("signed", "issued", "transmit_failed"):
                 pipeline_result = _process_invoice_transmit_only(existing_invoice.id)
             else:
                 pipeline_result = _process_invoice_irn_request(existing_invoice.id)
         except Exception as exc:
+            db.session.rollback()
             logger.exception("Pipeline resume failed for invoice %s: %s", existing_invoice.id, exc)
             return jsonify({"ok": False, "error": "pipeline resume failed", "details": str(exc)}), 500
 
